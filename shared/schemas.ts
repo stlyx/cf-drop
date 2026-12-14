@@ -1,4 +1,8 @@
 import { z } from 'zod';
+import {
+  TEXT_UPLOAD_MAX_CHUNKS,
+  TEXT_UPLOAD_MAX_DECOMPRESSED_BYTES,
+} from './text-upload';
 
 export const ADMIN_CSRF_HEADER = 'X-Requested-With';
 export const ADMIN_CSRF_VALUE = 'cf-drop';
@@ -87,11 +91,27 @@ export const UploadAbortRequestSchema = z.object({
   uploadToken: z.string().optional(),
 });
 
-export const UploadTextRequestSchema = z.object({
-  text: z.string().min(1),
+export const TextUploadEncodingSchema = z.enum(['deflate-raw', 'gzip', 'deflate', 'identity']);
+
+export const UploadTextMetaSchema = z.object({
   filename: z.string().max(255).optional(),
   note: z.string().max(10000).optional(),
   isPublic: z.boolean().optional(),
+});
+
+export const UploadTextRequestSchema = UploadTextMetaSchema.extend({
+  text: z.string().min(1),
+});
+
+export const UploadTextInitRequestSchema = UploadTextMetaSchema.extend({
+  sizeBytes: z.number().int().min(1).max(TEXT_UPLOAD_MAX_DECOMPRESSED_BYTES),
+});
+
+export const UploadTextCompleteRequestSchema = z.object({
+  recordId: z.string().min(1),
+  uploadToken: z.string().optional(),
+  chunkCount: z.number().int().min(1).max(TEXT_UPLOAD_MAX_CHUNKS),
+  encoding: TextUploadEncodingSchema,
 });
 
 export const RecordPatchSchema = z.object({

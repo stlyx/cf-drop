@@ -1,19 +1,43 @@
 import { zValidator } from '@hono/zod-validator';
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import {
   DEFAULT_USER_ID,
   UploadAbortRequestSchema,
   UploadCompleteRequestSchema,
   UploadInitRequestSchema,
+  UploadTextCompleteRequestSchema,
+  UploadTextInitRequestSchema,
+  UploadTextMetaSchema,
   UploadTextRequestSchema,
 } from '../../shared/schemas';
+import {
+  decodeTextEnvelope,
+  normalizeTextUploadEncoding,
+  TEXT_UPLOAD_API_MARKER_HEADER,
+  TEXT_UPLOAD_ENCODING_HEADER,
+  TEXT_UPLOAD_MAX_CHUNK_BYTES,
+  TEXT_UPLOAD_MAX_CHUNKS,
+  TEXT_UPLOAD_MAX_DECOMPRESSED_BYTES,
+  TEXT_UPLOAD_MAX_META_BYTES,
+  type TextUploadEncoding,
+} from '../../shared/text-upload';
 import { createDb } from '../db';
 import type { AppEnv } from '../env';
 import { signScopedToken, verifyScopedToken } from '../lib/auth';
 import { createEntityId, createShortSlug } from '../lib/id';
 import { detectMimeType } from '../lib/mime';
 import { normalizeRelativePath } from '../lib/path';
-import { deleteR2Keys, streamR2Part } from '../lib/r2';
+import {
+  decompressStream,
+  deleteR2Keys,
+  deleteR2Prefix,
+  getTextChunkKey,
+  getTextChunkPrefix,
+  PayloadTooLargeError,
+  putStreamWithExactLength,
+  readStreamWithLimit,
+  streamR2Part,
+} from '../lib/r2';
 import {
   commitAnonQuota,
   getAnonConfig,
@@ -24,8 +48,312 @@ import {
 
 const PENDING_UPLOAD_TTL_MS = 60 * 60 * 1000; // 1 hour
 
+function resolveRequestUploadEncoding(c: Context<AppEnv>): TextUploadEncoding | null {
+  const raw = c.req.header(TEXT_UPLOAD_ENCODING_HEADER) ?? c.req.header('content-encoding');
+  return normalizeTextUploadEncoding(raw);
+}
+
+async function readCompressedRequestBytes(
+  c: Context<AppEnv>,
+  encoding: TextUploadEncoding,
+  maxBytes: number
+): Promise<
+  | { ok: true; bytes: Uint8Array }
+  | { ok: false; status: 400 | 413; error: string }
+> {
+  if (!c.req.raw.body) {
+    return { ok: false, status: 400, error: 'Missing request body' };
+  }
+  try {
+    const stream = decompressStream(
+      c.req.raw.body as unknown as ReadableStream<Uint8Array>,
+      encoding
+    );
+    const bytes = await readStreamWithLimit(stream, maxBytes);
+    return { ok: true, bytes };
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return { ok: false, status: 413, error: err.message };
+    }
+    return { ok: false, status: 400, error: 'Failed to decompress request body' };
+  }
+}
+
+async function saveTextDrop(
+  c: Context<AppEnv>,
+  input: {
+    textBytes: Uint8Array;
+    filename?: string;
+    note?: string;
+    isPublic?: boolean;
+  }
+) {
+  const db = createDb(c.env.DB);
+  const isAdmin = c.get('isAdmin');
+  const now = Date.now();
+
+  const sizeBytes = input.textBytes.byteLength;
+  if (sizeBytes === 0) {
+    return c.json({ error: 'Text content must not be empty' }, 400);
+  }
+  if (sizeBytes > TEXT_UPLOAD_MAX_DECOMPRESSED_BYTES) {
+    return c.json(
+      { error: `Text exceeds maximum allowed size (${TEXT_UPLOAD_MAX_DECOMPRESSED_BYTES} bytes)` },
+      413
+    );
+  }
+
+  let cleanName = 'note.md';
+  if (input.filename?.trim()) {
+    try {
+      cleanName = normalizeRelativePath(input.filename.trim());
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+  }
+
+  let anonEpoch = 0;
+
+  if (!isAdmin) {
+    const cfg = await getAnonConfig(db, 'anon_upload');
+    if (!isAnonQuotaAvailable(cfg, now)) {
+      return c.json({ error: 'Anonymous upload is disabled or exhausted' }, 403);
+    }
+    const res = await reserveAnonQuota(db, 'anon_upload', sizeBytes);
+    if (!res.ok) {
+      return c.json({ error: res.reason || 'Anonymous quota exceeded' }, 403);
+    }
+    anonEpoch = res.epoch;
+  }
+
+  const recordId = createEntityId();
+  const fileId = createEntityId();
+  const slug = createShortSlug();
+  const userId = isAdmin ? c.get('userId') : DEFAULT_USER_ID;
+  const r2Key = `drops/${recordId}/${fileId}/${cleanName}`;
+  const mimeType = detectMimeType(cleanName, 'text/markdown; charset=utf-8');
+
+  try {
+    await c.env.MY_BUCKET.put(r2Key, input.textBytes, {
+      httpMetadata: { contentType: mimeType },
+    });
+
+    await db
+      .insertInto('upload_records')
+      .values({
+        id: recordId,
+        slug,
+        user_id: userId,
+        note: (input.note ?? '').trim(),
+        total_size: sizeBytes,
+        is_public: isAdmin ? (input.isPublic === false ? 0 : 1) : 1,
+        status: 'active',
+        is_anon: isAdmin ? 0 : 1,
+        anon_epoch: anonEpoch,
+        created_at: now,
+        updated_at: now,
+      })
+      .execute();
+
+    await db
+      .insertInto('file_items')
+      .values({
+        id: fileId,
+        record_id: recordId,
+        user_id: userId,
+        kind: 'text',
+        relative_path: cleanName,
+        r2_key: r2Key,
+        mime_type: mimeType,
+        size_bytes: sizeBytes,
+        upload_status: 'completed',
+        r2_upload_id: null,
+        expires_at: null,
+        created_at: now,
+        updated_at: now,
+      })
+      .execute();
+
+    if (!isAdmin) {
+      await commitAnonQuota(db, 'anon_upload', anonEpoch, sizeBytes, sizeBytes);
+    }
+
+    return c.json({
+      ok: true as const,
+      recordId,
+      fileId,
+      slug,
+      sizeBytes,
+    });
+  } catch (err) {
+    if (!isAdmin) {
+      await releaseAnonQuota(db, 'anon_upload', anonEpoch, sizeBytes);
+    }
+    await deleteR2Keys(c.env.MY_BUCKET, [r2Key]).catch(() => {});
+    await db.deleteFrom('upload_records').where('id', '=', recordId).execute().catch(() => {});
+    return c.json({ error: (err as Error).message || 'Text upload failed' }, 500);
+  }
+}
+
+async function initChunkedTextDrop(
+  c: Context<AppEnv>,
+  body: {
+    filename?: string;
+    note?: string;
+    isPublic?: boolean;
+    sizeBytes: number;
+  }
+) {
+  const db = createDb(c.env.DB);
+  const isAdmin = c.get('isAdmin');
+  const now = Date.now();
+
+  let cleanName = 'note.md';
+  if (body.filename?.trim()) {
+    try {
+      cleanName = normalizeRelativePath(body.filename.trim());
+    } catch (err) {
+      return c.json({ error: (err as Error).message }, 400);
+    }
+  }
+
+  let anonEpoch = 0;
+  if (!isAdmin) {
+    const cfg = await getAnonConfig(db, 'anon_upload');
+    if (!isAnonQuotaAvailable(cfg, now)) {
+      return c.json({ error: 'Anonymous upload is disabled or exhausted' }, 403);
+    }
+    const res = await reserveAnonQuota(db, 'anon_upload', body.sizeBytes);
+    if (!res.ok) {
+      return c.json({ error: res.reason || 'Anonymous quota exceeded' }, 403);
+    }
+    anonEpoch = res.epoch;
+  }
+
+  const recordId = createEntityId();
+  const fileId = createEntityId();
+  const slug = createShortSlug();
+  const userId = isAdmin ? c.get('userId') : DEFAULT_USER_ID;
+  const r2Key = `drops/${recordId}/${fileId}/${cleanName}`;
+  const mimeType = detectMimeType(cleanName, 'text/markdown; charset=utf-8');
+
+  try {
+    await db
+      .insertInto('upload_records')
+      .values({
+        id: recordId,
+        slug,
+        user_id: userId,
+        note: (body.note ?? '').trim(),
+        total_size: 0,
+        is_public: isAdmin ? (body.isPublic === false ? 0 : 1) : 1,
+        status: 'pending',
+        is_anon: isAdmin ? 0 : 1,
+        anon_epoch: anonEpoch,
+        created_at: now,
+        updated_at: now,
+      })
+      .execute();
+
+    await db
+      .insertInto('file_items')
+      .values({
+        id: fileId,
+        record_id: recordId,
+        user_id: userId,
+        kind: 'text',
+        relative_path: cleanName,
+        r2_key: r2Key,
+        mime_type: mimeType,
+        size_bytes: body.sizeBytes,
+        upload_status: 'uploading',
+        r2_upload_id: null,
+        expires_at: now + PENDING_UPLOAD_TTL_MS,
+        created_at: now,
+        updated_at: now,
+      })
+      .execute();
+
+    const uploadToken = await signScopedToken(c.env, `upload:${recordId}`, 3600);
+    return c.json({
+      recordId,
+      fileId,
+      slug,
+      uploadToken,
+    });
+  } catch (err) {
+    if (!isAdmin) {
+      await releaseAnonQuota(db, 'anon_upload', anonEpoch, body.sizeBytes);
+    }
+    await db.deleteFrom('upload_records').where('id', '=', recordId).execute().catch(() => {});
+    return c.json({ error: (err as Error).message || 'Text upload init failed' }, 500);
+  }
+}
+
+function createSequentialR2ChunkStream(
+  bucket: AppEnv['Bindings']['MY_BUCKET'],
+  chunkKeys: string[]
+): ReadableStream<Uint8Array> {
+  let nextIdx = 0;
+  let currentReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        while (true) {
+          if (!currentReader) {
+            if (nextIdx >= chunkKeys.length) {
+              controller.close();
+              return;
+            }
+            const seq = nextIdx;
+            const key = chunkKeys[nextIdx++];
+            const obj = await bucket.get(key);
+            if (!obj || !obj.body) {
+              controller.error(new Error(`Missing uploaded text chunk #${seq}`));
+              return;
+            }
+            currentReader = (obj.body as unknown as ReadableStream<Uint8Array>).getReader();
+          }
+
+          const { value, done } = await currentReader.read();
+          if (done) {
+            currentReader.releaseLock();
+            currentReader = null;
+            continue;
+          }
+          if (value && value.byteLength > 0) {
+            controller.enqueue(value);
+            return;
+          }
+        }
+      } catch (err) {
+        if (currentReader) {
+          await currentReader.cancel().catch(() => {});
+          currentReader = null;
+        }
+        controller.error(err);
+      }
+    },
+    async cancel(reason) {
+      if (currentReader) {
+        await currentReader.cancel(reason).catch(() => {});
+        currentReader = null;
+      }
+    },
+  });
+}
+
 export const uploadRoutes = new Hono<AppEnv>()
   .basePath('/upload')
+  .use('/text', async (c, next) => {
+    c.header(TEXT_UPLOAD_API_MARKER_HEADER, '1');
+    await next();
+  })
+  .use('/text/*', async (c, next) => {
+    c.header(TEXT_UPLOAD_API_MARKER_HEADER, '1');
+    await next();
+  })
   .post('/init', zValidator('json', UploadInitRequestSchema), async (c) => {
     const db = createDb(c.env.DB);
     const body = c.req.valid('json');
@@ -361,7 +689,7 @@ export const uploadRoutes = new Hono<AppEnv>()
 
     const files = await db
       .selectFrom('file_items')
-      .select(['id', 'r2_key', 'r2_upload_id', 'size_bytes', 'upload_status'])
+      .select(['id', 'kind', 'r2_key', 'r2_upload_id', 'size_bytes', 'upload_status'])
       .where('record_id', '=', record.id)
       .execute();
 
@@ -369,6 +697,10 @@ export const uploadRoutes = new Hono<AppEnv>()
       if (f.r2_upload_id && f.upload_status === 'uploading') {
         try {
           await c.env.MY_BUCKET.resumeMultipartUpload(f.r2_key, f.r2_upload_id).abort();
+        } catch {}
+      } else if (f.kind === 'text' && f.upload_status === 'uploading') {
+        try {
+          await deleteR2Prefix(c.env.MY_BUCKET, getTextChunkPrefix(record.id, f.id));
         } catch {}
       }
     }
@@ -387,102 +719,299 @@ export const uploadRoutes = new Hono<AppEnv>()
 
     return c.json({ ok: true as const, deleted: true });
   })
-  .post('/text', zValidator('json', UploadTextRequestSchema), async (c) => {
+  .post(
+    '/text',
+    async (c, next) => {
+      const encoding = resolveRequestUploadEncoding(c);
+      if (encoding === null) {
+        return c.json({ error: 'Unsupported text upload encoding' }, 415);
+      }
+
+      const contentType = (c.req.header('content-type') ?? '').toLowerCase();
+      if (contentType.startsWith('application/octet-stream')) {
+        const readRes = await readCompressedRequestBytes(
+          c,
+          encoding,
+          TEXT_UPLOAD_MAX_DECOMPRESSED_BYTES + TEXT_UPLOAD_MAX_META_BYTES + 4
+        );
+        if (!readRes.ok) {
+          return c.json({ error: readRes.error }, readRes.status);
+        }
+
+        let decoded: { meta: unknown; textBytes: Uint8Array };
+        try {
+          decoded = decodeTextEnvelope(readRes.bytes);
+        } catch (err) {
+          return c.json({ error: (err as Error).message || 'Invalid text envelope' }, 400);
+        }
+
+        const parsedMeta = UploadTextMetaSchema.safeParse(decoded.meta);
+        if (!parsedMeta.success) {
+          return c.json({ error: 'Invalid text upload metadata' }, 400);
+        }
+
+        return saveTextDrop(c, {
+          textBytes: decoded.textBytes,
+          filename: parsedMeta.data.filename,
+          note: parsedMeta.data.note,
+          isPublic: parsedMeta.data.isPublic,
+        });
+      }
+
+      if (encoding !== 'identity') {
+        const readRes = await readCompressedRequestBytes(
+          c,
+          encoding,
+          TEXT_UPLOAD_MAX_DECOMPRESSED_BYTES + TEXT_UPLOAD_MAX_META_BYTES
+        );
+        if (!readRes.ok) {
+          return c.json({ error: readRes.error }, readRes.status);
+        }
+
+        let rawJson: unknown;
+        try {
+          rawJson = JSON.parse(new TextDecoder().decode(readRes.bytes));
+        } catch {
+          return c.json({ error: 'Invalid JSON payload' }, 400);
+        }
+
+        const parsed = UploadTextRequestSchema.safeParse(rawJson);
+        if (!parsed.success) {
+          return c.json({ error: 'Invalid text upload payload' }, 400);
+        }
+
+        return saveTextDrop(c, {
+          textBytes: new TextEncoder().encode(parsed.data.text),
+          filename: parsed.data.filename,
+          note: parsed.data.note,
+          isPublic: parsed.data.isPublic,
+        });
+      }
+
+      await next();
+    },
+    zValidator('json', UploadTextRequestSchema),
+    async (c) => {
+      const body = c.req.valid('json');
+      return saveTextDrop(c, {
+        textBytes: new TextEncoder().encode(body.text),
+        filename: body.filename,
+        note: body.note,
+        isPublic: body.isPublic,
+      });
+    }
+  )
+  .post(
+    '/text/init',
+    async (c, next) => {
+      const encoding = resolveRequestUploadEncoding(c);
+      if (encoding === null) {
+        return c.json({ error: 'Unsupported text upload encoding' }, 415);
+      }
+      if (encoding === 'identity') {
+        await next();
+        return;
+      }
+
+      const readRes = await readCompressedRequestBytes(c, encoding, TEXT_UPLOAD_MAX_META_BYTES);
+      if (!readRes.ok) {
+        return c.json({ error: readRes.error }, readRes.status);
+      }
+
+      let rawJson: unknown;
+      try {
+        rawJson = JSON.parse(new TextDecoder().decode(readRes.bytes));
+      } catch {
+        return c.json({ error: 'Invalid JSON payload' }, 400);
+      }
+
+      const parsed = UploadTextInitRequestSchema.safeParse(rawJson);
+      if (!parsed.success) {
+        return c.json({ error: 'Invalid text init payload' }, 400);
+      }
+
+      return initChunkedTextDrop(c, parsed.data);
+    },
+    zValidator('json', UploadTextInitRequestSchema),
+    async (c) => {
+      const body = c.req.valid('json');
+      return initChunkedTextDrop(c, body);
+    }
+  )
+  .on(['POST', 'PUT'], '/text/chunk', async (c) => {
+    const recordId = c.req.query('recordId') ?? '';
+    const seq = Number(c.req.query('seq'));
+    if (!recordId || !Number.isInteger(seq) || seq < 0 || seq >= TEXT_UPLOAD_MAX_CHUNKS) {
+      return c.json({ error: 'Invalid recordId or chunk seq' }, 400);
+    }
+
+    const isAdmin = c.get('isAdmin');
+    if (!isAdmin) {
+      const token = c.req.header('x-upload-token') ?? c.req.query('uploadToken') ?? '';
+      const valid = await verifyScopedToken(c.env, token, `upload:${recordId}`);
+      if (!valid) {
+        return c.json({ error: 'Unauthorized upload token' }, 401);
+      }
+    }
+
+    const rawContentLength = c.req.header('content-length');
+    if (rawContentLength !== undefined) {
+      const contentLength = Number(rawContentLength);
+      if (!Number.isFinite(contentLength) || contentLength <= 0) {
+        return c.json({ error: 'Chunk body must not be empty' }, 400);
+      }
+      if (contentLength > TEXT_UPLOAD_MAX_CHUNK_BYTES) {
+        return c.json(
+          { error: `Chunk exceeds maximum allowed size (${TEXT_UPLOAD_MAX_CHUNK_BYTES} bytes)` },
+          413
+        );
+      }
+    }
+
+    if (!c.req.raw.body) {
+      return c.json({ error: 'Missing chunk body stream' }, 400);
+    }
+
     const db = createDb(c.env.DB);
+    const record = await db
+      .selectFrom('upload_records')
+      .select(['id', 'status'])
+      .where('id', '=', recordId)
+      .executeTakeFirst();
+
+    if (!record || record.status !== 'pending') {
+      return c.json({ error: 'Pending text upload not found' }, 404);
+    }
+
+    const file = await db
+      .selectFrom('file_items')
+      .select(['id', 'record_id', 'kind', 'upload_status'])
+      .where('record_id', '=', recordId)
+      .where('kind', '=', 'text')
+      .executeTakeFirst();
+
+    if (!file || file.upload_status !== 'uploading') {
+      return c.json({ error: 'Active text upload target not found' }, 404);
+    }
+
+    let chunkBytes: Uint8Array;
+    try {
+      chunkBytes = await readStreamWithLimit(
+        c.req.raw.body as unknown as ReadableStream<Uint8Array>,
+        TEXT_UPLOAD_MAX_CHUNK_BYTES
+      );
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        return c.json({ error: err.message }, 413);
+      }
+      return c.json({ error: 'Failed to read chunk body' }, 400);
+    }
+
+    if (chunkBytes.byteLength === 0) {
+      return c.json({ error: 'Chunk body must not be empty' }, 400);
+    }
+
+    await c.env.MY_BUCKET.put(getTextChunkKey(recordId, file.id, seq), chunkBytes, {
+      httpMetadata: { contentType: 'application/octet-stream' },
+    });
+
+    return c.json({
+      ok: true as const,
+      seq,
+      sizeBytes: chunkBytes.byteLength,
+    });
+  })
+  .post('/text/complete', zValidator('json', UploadTextCompleteRequestSchema), async (c) => {
     const body = c.req.valid('json');
     const isAdmin = c.get('isAdmin');
-    const now = Date.now();
-
-    let cleanName = 'note.md';
-    if (body.filename?.trim()) {
-      try {
-        cleanName = normalizeRelativePath(body.filename.trim());
-      } catch (err) {
-        return c.json({ error: (err as Error).message }, 400);
-      }
-    }
-
-    const bytes = new TextEncoder().encode(body.text);
-    const sizeBytes = bytes.byteLength;
-    let anonEpoch = 0;
-
     if (!isAdmin) {
-      const cfg = await getAnonConfig(db, 'anon_upload');
-      if (!isAnonQuotaAvailable(cfg, now)) {
-        return c.json({ error: 'Anonymous upload is disabled or exhausted' }, 403);
+      const valid = await verifyScopedToken(
+        c.env,
+        body.uploadToken ?? '',
+        `upload:${body.recordId}`
+      );
+      if (!valid) {
+        return c.json({ error: 'Unauthorized upload token' }, 401);
       }
-      const res = await reserveAnonQuota(db, 'anon_upload', sizeBytes);
-      if (!res.ok) {
-        return c.json({ error: res.reason || 'Anonymous quota exceeded' }, 403);
-      }
-      anonEpoch = res.epoch;
     }
 
-    const recordId = createEntityId();
-    const fileId = createEntityId();
-    const slug = createShortSlug();
-    const userId = isAdmin ? c.get('userId') : DEFAULT_USER_ID;
-    const r2Key = `drops/${recordId}/${fileId}/${cleanName}`;
-    const mimeType = detectMimeType(cleanName, 'text/markdown; charset=utf-8');
+    const db = createDb(c.env.DB);
+    const record = await db
+      .selectFrom('upload_records')
+      .selectAll()
+      .where('id', '=', body.recordId)
+      .executeTakeFirst();
+
+    if (!record || record.status !== 'pending') {
+      return c.json({ error: 'Pending text upload record not found' }, 404);
+    }
+
+    const file = await db
+      .selectFrom('file_items')
+      .selectAll()
+      .where('record_id', '=', record.id)
+      .where('kind', '=', 'text')
+      .executeTakeFirst();
+
+    if (!file || file.upload_status !== 'uploading') {
+      return c.json({ error: 'Active text upload target not found' }, 404);
+    }
+
+    const chunkKeys = Array.from({ length: body.chunkCount }, (_, seq) =>
+      getTextChunkKey(record.id, file.id, seq)
+    );
+
+    const combinedStream = createSequentialR2ChunkStream(c.env.MY_BUCKET, chunkKeys);
+    const decompressedStream = decompressStream(combinedStream, body.encoding);
 
     try {
-      await c.env.MY_BUCKET.put(r2Key, bytes, {
-        httpMetadata: { contentType: mimeType },
-      });
-
-      await db
-        .insertInto('upload_records')
-        .values({
-          id: recordId,
-          slug,
-          user_id: userId,
-          note: (body.note ?? '').trim(),
-          total_size: sizeBytes,
-          is_public: isAdmin ? (body.isPublic === false ? 0 : 1) : 1,
-          status: 'active',
-          is_anon: isAdmin ? 0 : 1,
-          anon_epoch: anonEpoch,
-          created_at: now,
-          updated_at: now,
-        })
-        .execute();
-
-      await db
-        .insertInto('file_items')
-        .values({
-          id: fileId,
-          record_id: recordId,
-          user_id: userId,
-          kind: 'text',
-          relative_path: cleanName,
-          r2_key: r2Key,
-          mime_type: mimeType,
-          size_bytes: sizeBytes,
-          upload_status: 'completed',
-          r2_upload_id: null,
-          expires_at: null,
-          created_at: now,
-          updated_at: now,
-        })
-        .execute();
-
-      if (!isAdmin) {
-        await commitAnonQuota(db, 'anon_upload', anonEpoch, sizeBytes, sizeBytes);
-      }
-
-      return c.json({
-        ok: true as const,
-        recordId,
-        fileId,
-        slug,
-        sizeBytes,
-      });
+      await putStreamWithExactLength(
+        c.env.MY_BUCKET,
+        file.r2_key,
+        decompressedStream,
+        file.size_bytes,
+        { contentType: file.mime_type }
+      );
     } catch (err) {
-      if (!isAdmin) {
-        await releaseAnonQuota(db, 'anon_upload', anonEpoch, sizeBytes);
-      }
-      await deleteR2Keys(c.env.MY_BUCKET, [r2Key]).catch(() => {});
-      await db.deleteFrom('upload_records').where('id', '=', recordId).execute().catch(() => {});
-      return c.json({ error: (err as Error).message || 'Text upload failed' }, 500);
+      await deleteR2Keys(c.env.MY_BUCKET, [file.r2_key]).catch(() => {});
+      return c.json(
+        { error: (err as Error).message || 'Failed to assemble or decompress text chunks' },
+        400
+      );
     }
+
+    const now = Date.now();
+    await db
+      .updateTable('file_items')
+      .set({
+        upload_status: 'completed',
+        expires_at: null,
+        updated_at: now,
+      })
+      .where('id', '=', file.id)
+      .execute();
+
+    await db
+      .updateTable('upload_records')
+      .set({
+        status: 'active',
+        total_size: file.size_bytes,
+        updated_at: now,
+      })
+      .where('id', '=', record.id)
+      .execute();
+
+    if (record.is_anon === 1) {
+      await commitAnonQuota(db, 'anon_upload', record.anon_epoch, file.size_bytes, file.size_bytes);
+    }
+
+    await deleteR2Prefix(c.env.MY_BUCKET, getTextChunkPrefix(record.id, file.id)).catch(() => {});
+
+    return c.json({
+      ok: true as const,
+      recordId: record.id,
+      fileId: file.id,
+      slug: record.slug,
+      sizeBytes: file.size_bytes,
+    });
   });

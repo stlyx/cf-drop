@@ -287,6 +287,8 @@ export function UploadComposer({
       toast.error('请输入内容');
       return;
     }
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
     setUploading(true);
     setResult(null);
     try {
@@ -295,6 +297,8 @@ export function UploadComposer({
         filename: textFilename.trim() || 'note.md',
         note,
         isPublic: isAdmin ? isPublic : true,
+        signal: controller.signal,
+        onProgress: setProgress,
       });
       setResult(res);
       setResultWasText(true);
@@ -306,9 +310,15 @@ export function UploadComposer({
       toast.success('分享已创建');
       onUploaded?.(res);
     } catch (err) {
-      toast.error((err as Error).message || '创建失败');
+      if ((err as Error).name === 'AbortError') {
+        toast.info('已取消上传');
+      } else {
+        toast.error((err as Error).message || '创建失败');
+      }
     } finally {
+      abortControllerRef.current = null;
       setUploading(false);
+      setProgress(null);
     }
   }
 
@@ -721,7 +731,7 @@ export function UploadComposer({
           />
 
           <div className="flex items-center justify-end gap-2 shrink-0">
-            {uploading && tab === 'files' ? (
+            {uploading && (tab === 'files' || progress !== null) ? (
               <Button
                 type="button"
                 variant="destructive"

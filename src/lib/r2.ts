@@ -1,4 +1,5 @@
-import type { R2Bucket, R2UploadedPart } from '@cloudflare/workers-types';
+import type { R2Bucket, R2HTTPMetadata, R2UploadedPart } from '@cloudflare/workers-types';
+import type { TextUploadEncoding } from '../../shared/text-upload';
 import { createDb } from '../db';
 import type { Env } from '../env';
 
@@ -117,6 +118,115 @@ export async function deleteR2Keys(bucket: R2Bucket, keys: Array<string | null |
     deleted += batch.length;
   }
   return deleted;
+}
+
+export function getTextChunkPrefix(recordId: string, fileId: string): string {
+  return `_tmp/text-uploads/${recordId}/${fileId}/`;
+}
+
+export function getTextChunkKey(recordId: string, fileId: string, seq: number): string {
+  return `${getTextChunkPrefix(recordId, fileId)}${String(seq).padStart(6, '0')}`;
+}
+
+export async function deleteR2Prefix(bucket: R2Bucket, prefix: string): Promise<number> {
+  let deleted = 0;
+  let cursor: string | undefined;
+  do {
+    const page = await bucket.list({ prefix, cursor, limit: 1000 });
+    if (page.objects.length > 0) {
+      deleted += await deleteR2Keys(
+        bucket,
+        page.objects.map((o) => o.key)
+      );
+    }
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+  return deleted;
+}
+
+export class PayloadTooLargeError extends Error {
+  constructor(message = 'Payload exceeds maximum allowed size') {
+    super(message);
+    this.name = 'PayloadTooLargeError';
+  }
+}
+
+export async function readStreamWithLimit(
+  stream: ReadableStream<Uint8Array>,
+  maxBytes: number
+): Promise<Uint8Array> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new PayloadTooLargeError(`Payload exceeds limit of ${maxBytes} bytes`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (chunks.length === 0) return new Uint8Array(0);
+  if (chunks.length === 1) return chunks[0];
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+export function decompressStream(
+  stream: ReadableStream<Uint8Array>,
+  encoding: TextUploadEncoding
+): ReadableStream<Uint8Array> {
+  if (encoding === 'identity') {
+    return stream;
+  }
+  return stream.pipeThrough(
+    new DecompressionStream(encoding) as unknown as TransformStream<Uint8Array, Uint8Array>
+  );
+}
+
+export async function putStreamWithExactLength(
+  bucket: R2Bucket,
+  r2Key: string,
+  stream: ReadableStream<Uint8Array>,
+  expectedLength: number,
+  httpMetadata?: R2HTTPMetadata
+): Promise<void> {
+  const FixedStreamCtor = (
+    globalThis as unknown as {
+      FixedLengthStream?: new (expectedLength: number) => TransformStream<Uint8Array, Uint8Array>;
+    }
+  ).FixedLengthStream;
+
+  if (FixedStreamCtor) {
+    const fixed = stream.pipeThrough(new FixedStreamCtor(expectedLength));
+    await bucket.put(
+      r2Key,
+      fixed as unknown as Parameters<R2Bucket['put']>[1],
+      httpMetadata ? { httpMetadata } : undefined
+    );
+    return;
+  }
+
+  const exactBytes = await readStreamWithLimit(stream, expectedLength);
+  if (exactBytes.byteLength !== expectedLength) {
+    throw new Error(
+      `Decompressed size mismatch: expected ${expectedLength}, got ${exactBytes.byteLength}`
+    );
+  }
+  await bucket.put(r2Key, exactBytes, httpMetadata ? { httpMetadata } : undefined);
 }
 
 export async function streamR2Part(

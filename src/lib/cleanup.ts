@@ -1,6 +1,6 @@
 import { createDb } from '../db';
 import type { Env } from '../env';
-import { deleteR2Keys } from './r2';
+import { deleteR2Keys, deleteR2Prefix, getTextChunkPrefix } from './r2';
 import { releaseAnonQuota } from './settings';
 
 export interface CleanupSummary {
@@ -17,7 +17,7 @@ export async function cleanupExpiredUploads(
 
   const expiredFiles = await db
     .selectFrom('file_items')
-    .select(['id', 'record_id', 'r2_key', 'r2_upload_id', 'size_bytes'])
+    .select(['id', 'record_id', 'kind', 'r2_key', 'r2_upload_id', 'size_bytes'])
     .where('upload_status', '=', 'uploading')
     .where('expires_at', 'is not', null)
     .where('expires_at', '<', now)
@@ -37,7 +37,7 @@ export async function cleanupExpiredUploads(
 
   const pendingRecordMap = new Map(pendingRecords.map((r) => [r.id, r]));
 
-  // Abort multipart uploads in R2
+  // Abort multipart uploads and clean up pending text chunk prefixes in R2
   for (const file of expiredFiles) {
     if (file.r2_upload_id) {
       try {
@@ -45,6 +45,10 @@ export async function cleanupExpiredUploads(
       } catch {
         // Ignore if already aborted/expired in R2
       }
+    } else if (file.kind === 'text') {
+      try {
+        await deleteR2Prefix(env.MY_BUCKET, getTextChunkPrefix(file.record_id, file.id));
+      } catch {}
     }
   }
 
@@ -57,7 +61,7 @@ export async function cleanupExpiredUploads(
 
     const allRecordFiles = await db
       .selectFrom('file_items')
-      .select(['id', 'r2_key', 'r2_upload_id', 'size_bytes', 'upload_status'])
+      .select(['id', 'kind', 'r2_key', 'r2_upload_id', 'size_bytes', 'upload_status'])
       .where('record_id', '=', recordId)
       .execute();
 
@@ -65,6 +69,10 @@ export async function cleanupExpiredUploads(
       if (f.r2_upload_id && f.upload_status === 'uploading') {
         try {
           await env.MY_BUCKET.resumeMultipartUpload(f.r2_key, f.r2_upload_id).abort();
+        } catch {}
+      } else if (f.kind === 'text' && f.upload_status === 'uploading') {
+        try {
+          await deleteR2Prefix(env.MY_BUCKET, getTextChunkPrefix(recordId, f.id));
         } catch {}
       }
     }

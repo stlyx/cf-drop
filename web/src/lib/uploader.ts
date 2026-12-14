@@ -1,6 +1,7 @@
 import { ADMIN_CSRF_HEADER, ADMIN_CSRF_VALUE } from '@shared/schemas';
 import { api } from '@/lib/api';
 import type { StagedFileItem } from '@/lib/file-entry';
+import { uploadTextWithAdaptiveCompression } from '@/lib/text-compressor';
 
 export const CHUNK_SIZE_BYTES = 10 * 1024 * 1024; // 10MB per PRD §5.1.2
 
@@ -215,20 +216,17 @@ export async function uploadTextNote(opts: {
   filename?: string;
   note?: string;
   isPublic?: boolean;
+  signal?: AbortSignal;
+  onProgress?: (progress: UploadProgress) => void;
 }): Promise<UploadResult> {
-  const res = await api.upload.text.$post({
-    json: {
-      text: opts.text,
-      filename: opts.filename,
-      note: opts.note,
-      isPublic: opts.isPublic,
-    },
+  const data = await uploadTextWithAdaptiveCompression({
+    text: opts.text,
+    filename: opts.filename,
+    note: opts.note,
+    isPublic: opts.isPublic,
+    signal: opts.signal,
+    onProgress: opts.onProgress,
   });
-  if (!res.ok) {
-    const errJson = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(errJson.error || `文本保存失败 (${res.status})`);
-  }
-  const data = await res.json();
   return {
     recordId: data.recordId,
     slug: data.slug,

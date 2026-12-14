@@ -12,7 +12,7 @@ import {
 } from '../lib/auth';
 import { cleanupExpiredUploads } from '../lib/cleanup';
 import { normalizeRelativePath } from '../lib/path';
-import { deleteR2Keys } from '../lib/r2';
+import { deleteR2Keys, deleteR2Prefix, getTextChunkPrefix } from '../lib/r2';
 import { createSeekableTarball, type TarballFile } from '../lib/tarball';
 
 function tarballTicketScope(ids: string[]): string {
@@ -29,7 +29,7 @@ async function deleteRecordsCascade(
 
   const files = await db
     .selectFrom('file_items')
-    .select(['id', 'r2_key', 'r2_upload_id', 'upload_status'])
+    .select(['id', 'record_id', 'kind', 'r2_key', 'r2_upload_id', 'upload_status'])
     .where('record_id', 'in', recordIds)
     .execute();
 
@@ -37,6 +37,10 @@ async function deleteRecordsCascade(
     if (f.r2_upload_id && f.upload_status === 'uploading') {
       try {
         await c.env.MY_BUCKET.resumeMultipartUpload(f.r2_key, f.r2_upload_id).abort();
+      } catch {}
+    } else if (f.kind === 'text' && f.upload_status === 'uploading') {
+      try {
+        await deleteR2Prefix(c.env.MY_BUCKET, getTextChunkPrefix(f.record_id, f.id));
       } catch {}
     }
   }
