@@ -1,0 +1,34 @@
+e2e/text-upload-compression.spec.ts
+  h_fd849a306d5d93 1-304
+shared/schemas.ts
+  h_fd849a306d5d93 2-5,94-96,102-116
+shared/text-upload.ts
+  h_fd849a306d5d93 1-86
+src/lib/cleanup.ts
+  h_fd849a306d5d93 3,20,40,48-51,64,73-76
+src/lib/r2.ts
+  h_fd849a306d5d93 1-2,123-231
+src/routes/admin-records.ts
+  h_fd849a306d5d93 15,32,41-44
+src/routes/upload.ts
+  h_fd849a306d5d93 2,8-10,13-23,30-40,51-346,349-356,692,701-704,722-728,730-788,790-801,803-814,816-846,848,850-853,855-867,871-895,897,899-908,910-912,914-916,918-934,936,938-974,976-1005,1007-1016
+test/text-upload.test.ts
+  h_fd849a306d5d93 1-342
+web/src/components/drop/UploadComposer.tsx
+  h_fd849a306d5d93 290-291,300-301,313-317,319,321,734
+web/src/lib/text-compressor.ts
+  h_fd849a306d5d93 1-480
+web/src/lib/uploader.ts
+  h_fd849a306d5d93 4,219-220,222-228
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "fad53722ae18e92471ecf00af0834caa2bc6d0d4",
+  "prompts": {},
+  "humans": {
+    "h_fd849a306d5d93": {
+      "author": "stlyx <3462584+stlyx@users.noreply.github.com>"
+    }
+  }
+}
