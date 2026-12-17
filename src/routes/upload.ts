@@ -25,7 +25,7 @@ import { createDb } from '../db';
 import type { AppEnv } from '../env';
 import { signScopedToken, verifyScopedToken } from '../lib/auth';
 import { createEntityId, createShortSlug } from '../lib/id';
-import { detectMimeType } from '../lib/mime';
+import { detectExtensionFromBytes, detectMimeType } from '../lib/mime';
 import { normalizeRelativePath } from '../lib/path';
 import {
   decompressStream,
@@ -146,7 +146,7 @@ async function saveTextDrop(
         user_id: userId,
         note: (input.note ?? '').trim(),
         total_size: sizeBytes,
-        is_public: isAdmin ? (input.isPublic === false ? 0 : 1) : 1,
+        is_public: input.isPublic === false ? 0 : 1,
         status: 'active',
         is_anon: isAdmin ? 0 : 1,
         anon_epoch: anonEpoch,
@@ -246,7 +246,7 @@ async function initChunkedTextDrop(
         user_id: userId,
         note: (body.note ?? '').trim(),
         total_size: 0,
-        is_public: isAdmin ? (body.isPublic === false ? 0 : 1) : 1,
+        is_public: body.isPublic === false ? 0 : 1,
         status: 'pending',
         is_anon: isAdmin ? 0 : 1,
         anon_epoch: anonEpoch,
@@ -354,6 +354,123 @@ export const uploadRoutes = new Hono<AppEnv>()
     c.header(TEXT_UPLOAD_API_MARKER_HEADER, '1');
     await next();
   })
+  .on(['POST', 'PUT'], '/', async (c) => {
+    const db = createDb(c.env.DB);
+    const isAdmin = c.get('isAdmin');
+    const now = Date.now();
+
+    const rawFilename = c.req.query('filename') ?? c.req.query('name') ?? '';
+    let explicitName: string | null = null;
+    if (rawFilename.trim()) {
+      try {
+        explicitName = normalizeRelativePath(rawFilename.trim());
+      } catch (err) {
+        return c.json({ error: (err as Error).message }, 400);
+      }
+    }
+
+    const isPublicQuery = c.req.query('isPublic') ?? c.req.query('public');
+    const isPublic = isPublicQuery === 'false' || isPublicQuery === '0' ? 0 : 1;
+    const note = (c.req.query('note') ?? '').trim().slice(0, 10000);
+
+    const buf = await c.req.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    const sizeBytes = bytes.byteLength;
+    if (sizeBytes === 0 && !explicitName) {
+      return c.json({ error: 'Empty request body' }, 400);
+    }
+
+    let anonEpoch = 0;
+    if (!isAdmin) {
+      const cfg = await getAnonConfig(db, 'anon_upload');
+      if (!isAnonQuotaAvailable(cfg, now)) {
+        return c.json({ error: 'Anonymous upload is disabled or exhausted' }, 403);
+      }
+      const res = await reserveAnonQuota(db, 'anon_upload', sizeBytes);
+      if (!res.ok) {
+        return c.json({ error: res.reason || 'Anonymous quota exceeded' }, 403);
+      }
+      anonEpoch = res.epoch;
+    }
+
+    const recordId = createEntityId();
+    const fileId = createEntityId();
+    const slug = createShortSlug();
+    const userId = isAdmin ? c.get('userId') : DEFAULT_USER_ID;
+
+    const detected = explicitName ? null : detectExtensionFromBytes(bytes);
+    const cleanName = explicitName ?? `${slug}${detected!.ext}`;
+    const mimeType = detectMimeType(cleanName);
+    const kind =
+      detected?.isText || mimeType.startsWith('text/') ? 'text' : 'file';
+    const r2Key = `drops/${recordId}/${fileId}/${cleanName}`;
+
+    try {
+      await c.env.MY_BUCKET.put(r2Key, bytes, {
+        httpMetadata: { contentType: mimeType },
+      });
+
+      await db
+        .insertInto('upload_records')
+        .values({
+          id: recordId,
+          slug,
+          user_id: userId,
+          note,
+          total_size: sizeBytes,
+          is_public: isPublic,
+          status: 'active',
+          is_anon: isAdmin ? 0 : 1,
+          anon_epoch: anonEpoch,
+          created_at: now,
+          updated_at: now,
+        })
+        .execute();
+
+      await db
+        .insertInto('file_items')
+        .values({
+          id: fileId,
+          record_id: recordId,
+          user_id: userId,
+          kind,
+          relative_path: cleanName,
+          r2_key: r2Key,
+          mime_type: mimeType,
+          size_bytes: sizeBytes,
+          upload_status: 'completed',
+          r2_upload_id: null,
+          expires_at: null,
+          created_at: now,
+          updated_at: now,
+        })
+        .execute();
+
+      if (!isAdmin) {
+        await commitAnonQuota(db, 'anon_upload', anonEpoch, sizeBytes, sizeBytes);
+      }
+
+      const origin = new URL(c.req.url).origin;
+      return c.json({
+        ok: true as const,
+        recordId,
+        fileId,
+        slug,
+        filename: cleanName,
+        mimeType,
+        sizeBytes,
+        isPublic: isPublic === 1,
+        url: `${origin}/f/${slug}`,
+      });
+    } catch (err) {
+      if (!isAdmin) {
+        await releaseAnonQuota(db, 'anon_upload', anonEpoch, sizeBytes);
+      }
+      await deleteR2Keys(c.env.MY_BUCKET, [r2Key]).catch(() => {});
+      await db.deleteFrom('upload_records').where('id', '=', recordId).execute().catch(() => {});
+      return c.json({ error: (err as Error).message || 'Upload failed' }, 500);
+    }
+  })
   .post('/init', zValidator('json', UploadInitRequestSchema), async (c) => {
     const db = createDb(c.env.DB);
     const body = c.req.valid('json');
@@ -399,7 +516,7 @@ export const uploadRoutes = new Hono<AppEnv>()
     const recordId = createEntityId();
     const slug = createShortSlug();
     const userId = isAdmin ? c.get('userId') : DEFAULT_USER_ID;
-    const isPublic = isAdmin ? (body.isPublic === false ? 0 : 1) : 1;
+    const isPublic = body.isPublic === false ? 0 : 1;
 
     try {
       await db
