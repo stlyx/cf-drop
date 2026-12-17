@@ -1,0 +1,38 @@
+src/lib/markdown-page.ts
+  h_fd849a306d5d93 23,62-65,105-108,128,135-138,195,216-225,243,249
+src/lib/mime.ts
+  h_fd849a306d5d93 79-199
+src/routes/drop.ts
+  h_fd849a306d5d93 17,84-136,141-142,168,300-311,349,373-380,397
+src/routes/upload.ts
+  h_fd849a306d5d93 28,149,249,357-473,519
+test/phase2.test.ts
+  h_fd849a306d5d93 4,150-171
+web/src/components/drop/DropPreviewPane.tsx
+  h_fd849a306d5d93 25,186-223,514-517
+web/src/components/drop/MarkdownViewer.tsx
+  h_fd849a306d5d93 79,83,88-105
+web/src/components/drop/UploadComposer.tsx
+  h_fd849a306d5d93 15,18,24,52,58-125,161,173,182-183,187-188,190-282,340-346,360-366,400,438,469,474,476-516,556-585,690,704-716,900-916,931,935-946,974-977,982,989,994-1045,1075,1114-1179
+web/src/components/drop/drop-tree-utils.ts
+  h_fd849a306d5d93 168-182,185
+web/src/components/live/ExcalidrawIconPicker.tsx
+  h_fd849a306d5d93 1-295
+web/src/components/live/LiveExcalidrawEditor.tsx
+  h_fd849a306d5d93 16,27-32,34-37,210-251,256-257,262-265
+web/src/lib/excalidraw-wireframe-lib.ts
+  h_fd849a306d5d93 1-1200
+web/src/pages/AdminDropsPage.tsx
+  h_fd849a306d5d93 44,241,250,534
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "dd0f215d547eb7e470f7604d7c545ad1e24f0179",
+  "prompts": {},
+  "humans": {
+    "h_fd849a306d5d93": {
+      "author": "stlyx <3462584+stlyx@users.noreply.github.com>"
+    }
+  }
+}
