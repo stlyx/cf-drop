@@ -1,0 +1,16 @@
+e2e/diagram-preview.spec.ts
+  h_fd849a306d5d93 48-65
+web/src/App.tsx
+  h_fd849a306d5d93 172
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c6eb1e77b5580f5366232700090c3791c25c8132",
+  "prompts": {},
+  "humans": {
+    "h_fd849a306d5d93": {
+      "author": "stlyx <3462584+stlyx@users.noreply.github.com>"
+    }
+  }
+}
